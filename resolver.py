@@ -30,7 +30,7 @@ def validate_url(url):
         raise ValueError('Only public Facebook, Instagram, Meta or YouTube links are supported here. Upload the video instead.')
     return url
 def yt_dlp_args():
-    return ['yt-dlp','--no-playlist','--no-warnings','--socket-timeout','30']
+    return ['yt-dlp','--no-playlist','--no-warnings','--socket-timeout','30','--extractor-args','youtube:player_client=android,ios,tv,web']
 def probe(url):
     proc=subprocess.run(yt_dlp_args()+['-J','--skip-download',url],capture_output=True,text=True,timeout=90)
     if proc.returncode!=0:
@@ -63,7 +63,7 @@ def decode_audio(path):
     return np.frombuffer(proc.stdout,dtype=np.int16).astype(np.float32)/32768.0
 def transcribe_file(path,language='en',translate=False):
     model=get_model(language)
-    segments,info=model.transcribe(decode_audio(path),language=None if language=='en' else language,task='translate' if translate else 'transcribe',beam_size=5,vad_filter=True,condition_on_previous_text=False)
+    segments,info=model.transcribe(decode_audio(path),language=None if language=='en' else language,task='translate' if translate else 'transcribe',beam_size=5,vad_filter=False,condition_on_previous_text=False)
     out=[]
     for s in segments:
         text=' '.join((s.text or '').split())
