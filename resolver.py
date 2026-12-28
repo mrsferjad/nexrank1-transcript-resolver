@@ -71,9 +71,9 @@ def get_model(language):
             from faster_whisper import WhisperModel
             MODELS[name] = WhisperModel(name, device='cpu', compute_type='int8', download_root=os.environ.get('WHISPER_DOWNLOAD_ROOT','/app/models'))
         return MODELS[name]
-def transcribe_file(path, language='en', translate=False):
+def decode_audio(path):     import numpy as np     proc = subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-i',path,'-vn','-ac','1','-ar','16000','-f','s16le','pipe:1'], capture_output=True, timeout=300)     if proc.returncode != 0 or len(proc.stdout) < 3200:         raise RuntimeError('That media could not be read. Upload the video instead.')     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0 def transcribe_file(path, language='en', translate=False):
     model = get_model(language)
-    segments, info = model.transcribe(path, language=None if language == 'en' else language, task='translate' if translate else 'transcribe', beam_size=5, vad_filter=True, condition_on_previous_text=False)
+    segments, info = model.transcribe(decode_audio(path), language=None if language == 'en' else language, task='translate' if translate else 'transcribe', beam_size=5, vad_filter=True, condition_on_previous_text=False)
     out = []
     for s in segments:
         text = ' '.join((s.text or '').split())
