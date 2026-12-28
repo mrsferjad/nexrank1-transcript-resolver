@@ -1,215 +1,197 @@
 #!/usr/bin/env python3
-"""Nexrank1 link resolver prototype.
-
-Purpose: accept a public Facebook / Instagram / Meta Ad Library / YouTube URL,
-ask yt-dlp for metadata, then stream only small mono audio to the visitor's
-browser. The existing Nexrank1 page then runs Whisper in the browser, so this
-server never stores the video and never needs a paid transcription API.
-
-Stdlib only. Requires yt-dlp and ffmpeg on PATH.
-Run behind HTTPS (Caddy/Nginx) in production. Never expose this raw port.
-"""
-import base64
-import hashlib
-import hmac
-import ipaddress
-import json
-import os
-import re
-import subprocess
-import threading
-import time
+import base64, hashlib, hmac, json, os, re, subprocess, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
-SECRET = os.environ.get("RESOLVER_SECRET", "").encode()
-ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://nexrank1.com")
-MAX_DURATION = int(os.environ.get("MAX_DURATION_SECONDS", "1800"))  # 30 min
-MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", str(40 * 1024 * 1024)))
-TOKEN_TTL = 600
-YTDLP = os.environ.get("YTDLP_BIN", "yt-dlp")
-FFMPEG = os.environ.get("FFMPEG_BIN", "ffmpeg")
-COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE", "")  # optional, server-only
-SEMAPHORE = threading.BoundedSemaphore(int(os.environ.get("MAX_CONCURRENT", "2")))
+SECRET = os.environ.get('RESOLVER_SECRET', '')
+ALLOWED_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'https://nexrank1.com')
+TOKEN_TTL = 900
+MAX_DURATION = 20 * 60
+ALLOWED_HOSTS = ('facebook.com','fb.watch','instagram.com','meta.com','youtube.com','youtu.be')
+SEMAPHORE = threading.BoundedSemaphore(2)
 RATE = {}
 RATE_LOCK = threading.Lock()
+MODELS = {}
+MODELS_LOCK = threading.Lock()
+LANGS = {'en':'en','english':'en','ur':'ur','urdu':'ur','hi':'hi','hindi':'hi','es':'es','spanish':'es','ar':'ar','arabic':'ar','zh':'zh','chinese':'zh'}
 
-ALLOWED_HOSTS = {
-    "facebook.com", "www.facebook.com", "m.facebook.com", "fb.watch",
-    "instagram.com", "www.instagram.com",
-    "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
-    "youtube-nocookie.com", "www.youtube-nocookie.com",
-}
-
-def validate_url(raw: str) -> str:
-    if not isinstance(raw, str) or len(raw) > 2048:
-        raise ValueError("Invalid link")
-    u = urlparse(raw.strip())
-    if u.scheme != "https" or u.username or u.password:
-        raise ValueError("Only a normal https link is allowed")
-    host = (u.hostname or "").lower()
-    if host not in ALLOWED_HOSTS:
-        raise ValueError("Only Facebook, Instagram, Meta Ad Library and YouTube links are allowed")
-    try:
-        ipaddress.ip_address(host)
-        raise ValueError("IP links are not allowed")
-    except ValueError as e:
-        if str(e) == "IP links are not allowed":
-            raise
-    if "facebook.com" in host and u.path.startswith("/ads/library"):
-        if not re.search(r"(^|&)id=\d+", u.query):
-            raise ValueError("Meta Ad Library link must contain the single ad id")
-    return raw.strip()
-
-def sign(payload: dict) -> str:
-    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
-    sig = hmac.new(SECRET, body.encode(), hashlib.sha256).hexdigest()
-    return body + "." + sig
-
-def verify(token: str) -> dict:
-    body, sig = token.rsplit(".", 1)
-    expected = hmac.new(SECRET, body.encode(), hashlib.sha256).hexdigest()
+def b64e(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+def b64d(text):
+    return base64.urlsafe_b64decode(text + '=' * (-len(text) % 4))
+def sign(payload):
+    body = b64e(json.dumps(payload, separators=(',',':')).encode())
+    sig = hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return body + '.' + sig
+def verify(token):
+    body, sig = token.rsplit('.', 1)
+    expected = hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
-        raise ValueError("Bad token")
-    payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
-    if payload.get("exp", 0) < int(time.time()):
-        raise ValueError("Token expired, paste the link again")
-    payload["url"] = validate_url(payload["url"])
+        raise ValueError('Bad token')
+    payload = json.loads(b64d(body))
+    if int(payload.get('exp', 0)) < int(time.time()):
+        raise ValueError('Token expired, generate the transcript again')
     return payload
-
-def ytdlp_base():
-    cmd = [YTDLP, "--no-playlist", "--no-warnings", "--socket-timeout", "20",
-           "--retries", "2", "--fragment-retries", "2"]
-    if COOKIES_FILE:
-        cmd += ["--cookies", COOKIES_FILE]
-    return cmd
-
-def probe(url: str) -> dict:
-    cmd = ytdlp_base() + ["-J", "--skip-download", url]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Platform took too long. Try again or upload the video.")
-    if out.returncode != 0:
-        err = (out.stderr or "").lower()
-        if "login" in err or "cookies" in err or "not available" in err:
-            raise RuntimeError("This link needs login on the platform side. Upload the video instead.")
-        raise RuntimeError("Could not read this link. It may be private, removed, or blocked.")
-    info = json.loads(out.stdout)
-    if info.get("is_live"):
-        raise RuntimeError("Live streams are not supported")
-    duration = info.get("duration")
+def validate_url(url):
+    url = (url or '').strip()
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme not in ('http','https') or not any(host == h or host.endswith('.' + h) for h in ALLOWED_HOSTS):
+        raise ValueError('Only public Facebook, Instagram, Meta or YouTube links are supported here. Upload the video instead.')
+    return url
+def yt_dlp_args():
+    return ['yt-dlp','--no-playlist','--no-warnings','--socket-timeout','30']
+def probe(url):
+    proc = subprocess.run(yt_dlp_args() + ['-J','--skip-download',url], capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0:
+        err = (proc.stderr or '').lower()
+        if 'login' in err or 'private' in err or 'sign in' in err:
+            raise RuntimeError('This link needs login on the platform side. Upload the video instead.')
+        raise RuntimeError('That link could not be read. Make sure the post is public, or upload the video.')
+    info = json.loads(proc.stdout)
+    duration = info.get('duration')
     if duration and duration > MAX_DURATION:
-        raise RuntimeError("Video is longer than 30 minutes")
-    return {"title": info.get("title") or "Video", "duration": duration,
-            "extractor": info.get("extractor_key") or info.get("extractor")}
-
-def stream_audio(url: str, wfile):
-    """yt-dlp best audio -> ffmpeg 16kHz mono mp3 -> HTTP response."""
-    dl = subprocess.Popen(
-        ytdlp_base() + ["-f", "bestaudio/best", "-o", "-", url],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    ff = subprocess.Popen(
-        [FFMPEG, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-         "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "32k",
-         "-f", "mp3", "pipe:1"],
-        stdin=dl.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if dl.stdout:
-        dl.stdout.close()
-    sent = 0
-    try:
-        while True:
-            chunk = ff.stdout.read(65536)
-            if not chunk:
-                break
-            sent += len(chunk)
-            if sent > MAX_AUDIO_BYTES:
-                raise RuntimeError("Audio too large")
-            wfile.write(chunk)
-    finally:
-        for p in (ff, dl):
-            try:
-                p.kill()
-            except Exception:
-                pass
-    return sent
+        raise RuntimeError('That video is longer than 20 minutes. Please use a shorter clip.')
+    return {'title': info.get('title'), 'duration': duration, 'extractor': info.get('extractor_key')}
+def stream_audio(url, out):
+    yt = subprocess.Popen(yt_dlp_args() + ['-f','bestaudio/best','-o','-',url], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    ff = subprocess.Popen(['ffmpeg','-hide_banner','-loglevel','error','-i','pipe:0','-vn','-ac','1','-ar','16000','-b:a','48k','-f','mp3','pipe:1'], stdin=yt.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    yt.stdout.close()
+    while True:
+        chunk = ff.stdout.read(65536)
+        if not chunk:
+            break
+        out.write(chunk)
+    ff.wait(timeout=300)
+    yt.wait(timeout=30)
+def get_model(language):
+    name = 'base.en' if language == 'en' else 'base'
+    with MODELS_LOCK:
+        if name not in MODELS:
+            from faster_whisper import WhisperModel
+            MODELS[name] = WhisperModel(name, device='cpu', compute_type='int8', download_root=os.environ.get('WHISPER_DOWNLOAD_ROOT','/app/models'))
+        return MODELS[name]
+def transcribe_file(path, language='en', translate=False):
+    model = get_model(language)
+    segments, info = model.transcribe(path, language=None if language == 'en' else language, task='translate' if translate else 'transcribe', beam_size=5, vad_filter=True, condition_on_previous_text=False)
+    out = []
+    for s in segments:
+        text = ' '.join((s.text or '').split())
+        if text:
+            out.append({'start': round(s.start, 2), 'end': round(s.end, 2), 'text': text})
+    return out
+def download_audio(url, directory):
+    meta = probe(url)
+    path = os.path.join(directory, 'audio.mp3')
+    with open(path, 'wb') as f:
+        stream_audio(url, f)
+    if os.path.getsize(path) < 1000:
+        raise RuntimeError('No audio could be downloaded from that link. Upload the video instead.')
+    return path, meta
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Nexrank1Resolver/0.1"
-    def log_message(self, fmt, *args):  # do not log URLs or tokens
+    def log_message(self, *args):
         pass
     def cors(self):
-        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Vary", "Origin")
+        self.send_header('Access-Control-Allow-Origin', ALLOWED_ORIGIN)
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Vary', 'Origin')
     def json_reply(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self.cors()
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers(); self.wfile.write(body)
     def rate_ok(self):
         ip = self.client_address[0]
         now = int(time.time())
         with RATE_LOCK:
             hits = [t for t in RATE.get(ip, []) if now - t < 3600]
-            if len(hits) >= 20:
+            if len(hits) >= 30:
                 return False
             hits.append(now); RATE[ip] = hits; return True
     def do_OPTIONS(self):
         self.send_response(204); self.cors(); self.end_headers()
     def do_GET(self):
         parsed = urlparse(self.path)
-        if parsed.path == "/health":
-            return self.json_reply(200, {"ok": True})
-        if parsed.path != "/audio":
-            return self.json_reply(404, {"error": "Not found"})
+        if parsed.path == '/health':
+            return self.json_reply(200, {'ok': True, 'transcribe': True})
+        if parsed.path != '/audio':
+            return self.json_reply(404, {'error': 'Not found'})
         if not SECRET:
-            return self.json_reply(500, {"error": "Server not configured"})
+            return self.json_reply(500, {'error': 'Server not configured'})
         try:
-            payload = verify(parse_qs(parsed.query).get("token", [""])[0])
+            payload = verify(parse_qs(parsed.query).get('token', [''])[0])
         except Exception as e:
-            return self.json_reply(400, {"error": str(e)})
+            return self.json_reply(400, {'error': str(e)})
         if not SEMAPHORE.acquire(timeout=5):
-            return self.json_reply(429, {"error": "Busy, try again in a minute"})
+            return self.json_reply(429, {'error': 'Busy, try again in a minute'})
         try:
             self.send_response(200); self.cors()
-            self.send_header("Content-Type", "audio/mpeg")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header('Content-Type', 'audio/mpeg')
+            self.send_header('Cache-Control', 'no-store')
             self.end_headers()
-            stream_audio(payload["url"], self.wfile)
+            stream_audio(payload['url'], self.wfile)
         except Exception:
-            pass  # headers already sent; browser sees a short/failed audio blob
+            pass
         finally:
             SEMAPHORE.release()
     def do_POST(self):
-        if urlparse(self.path).path != "/resolve":
-            return self.json_reply(404, {"error": "Not found"})
+        path = urlparse(self.path).path
+        if path not in ('/resolve', '/transcribe', '/transcribe-upload'):
+            return self.json_reply(404, {'error': 'Not found'})
         if not SECRET:
-            return self.json_reply(500, {"error": "Server not configured"})
+            return self.json_reply(500, {'error': 'Server not configured'})
         if not self.rate_ok():
-            return self.json_reply(429, {"error": "Too many links this hour"})
+            return self.json_reply(429, {'error': 'Too many links this hour'})
+        if not SEMAPHORE.acquire(timeout=5):
+            return self.json_reply(429, {'error': 'Busy, try again in a minute'})
         try:
-            length = min(int(self.headers.get("Content-Length", "0")), 8192)
-            data = json.loads(self.rfile.read(length) or b"{}")
-            url = validate_url(data.get("url", ""))
-            if not SEMAPHORE.acquire(timeout=5):
-                return self.json_reply(429, {"error": "Busy, try again in a minute"})
-            try:
-                meta = probe(url)
-            finally:
-                SEMAPHORE.release()
-            token = sign({"url": url, "exp": int(time.time()) + TOKEN_TTL})
-            return self.json_reply(200, {"ok": True, **meta, "audio_path": "/audio?token=" + token})
+            if path == '/transcribe-upload':
+                length = min(int(self.headers.get('Content-Length', '0')), 200 * 1024 * 1024)
+                raw = self.rfile.read(length)
+                ctype = self.headers.get('Content-Type', '')
+                boundary = ctype.split('boundary=')[-1].strip().encode()
+                parts = raw.split(b'--' + boundary)
+                file_bytes = b''; language = 'en'; translate = False
+                for part in parts:
+                    if b'name="file"' in part:
+                        file_bytes = part.split(b'\r\n\r\n', 1)[-1].rstrip(b'\r\n')
+                    elif b'name="language"' in part:
+                        language = LANGS.get(part.split(b'\r\n\r\n', 1)[-1].strip().decode(errors='ignore').lower(), 'en')
+                    elif b'name="translate"' in part:
+                        translate = b'true' in part.lower()
+                if len(file_bytes) < 1000:
+                    return self.json_reply(400, {'error': 'Choose a video or audio file first.'})
+                with tempfile.TemporaryDirectory() as td:
+                    fpath = os.path.join(td, 'upload.bin')
+                    with open(fpath, 'wb') as f:
+                        f.write(file_bytes)
+                    segs = transcribe_file(fpath, language, translate)
+                return self.json_reply(200, {'ok': True, 'segments': segs, 'text': ' '.join(s['text'] for s in segs)})
+            length = min(int(self.headers.get('Content-Length', '0')), 8192)
+            data = json.loads(self.rfile.read(length) or b'{}')
+            url = validate_url(data.get('url', ''))
+            if path == '/transcribe':
+                language = LANGS.get(str(data.get('language') or 'en').lower(), 'en')
+                with tempfile.TemporaryDirectory() as td:
+                    apath, meta = download_audio(url, td)
+                    segs = transcribe_file(apath, language, bool(data.get('translate')))
+                return self.json_reply(200, {'ok': True, 'title': meta.get('title'), 'duration': meta.get('duration'), 'segments': segs, 'text': ' '.join(s['text'] for s in segs)})
+            meta = probe(url)
+            token = sign({'url': url, 'exp': int(time.time()) + TOKEN_TTL})
+            return self.json_reply(200, {'ok': True, **meta, 'audio_path': '/audio?token=' + token})
         except ValueError as e:
-            return self.json_reply(400, {"error": str(e)})
+            return self.json_reply(400, {'error': str(e)})
         except RuntimeError as e:
-            return self.json_reply(422, {"error": str(e)})
-        except Exception:
-            return self.json_reply(500, {"error": "Resolver failed"})
+            return self.json_reply(422, {'error': str(e)})
+        except Exception as e:
+            return self.json_reply(500, {'error': 'Transcription failed: ' + str(e)})
+        finally:
+            SEMAPHORE.release()
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     if not SECRET:
-        raise SystemExit("Set RESOLVER_SECRET first")
-    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8787"))), Handler).serve_forever()
+        raise SystemExit('Set RESOLVER_SECRET first')
+    ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '8787'))), Handler).serve_forever()
