@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-import base64, hashlib, hmac, json, os, subprocess, tempfile, threading, time
+import base64, hashlib, hmac, json, os, re, subprocess, tempfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 SECRET=os.environ.get('RESOLVER_SECRET','')
 ALLOWED_ORIGIN=os.environ.get('ALLOWED_ORIGIN','https://nexrank1.com')
 TOKEN_TTL=900
@@ -10,6 +10,9 @@ ALLOWED_HOSTS=('facebook.com','fb.watch','instagram.com','meta.com','youtube.com
 SEMAPHORE=threading.BoundedSemaphore(1)
 RATE={}; RATE_LOCK=threading.Lock(); MODELS={}; MODELS_LOCK=threading.Lock()
 LANGS={'en':'en','english':'en','ur':'ur','urdu':'ur','hi':'hi','hindi':'hi','es':'es','spanish':'es','ar':'ar','arabic':'ar','zh':'zh','chinese':'zh'}
+LANG_NAMES={'en':'english','ur':'urdu','hi':'hindi','es':'spanish','ar':'arabic','zh':'chinese'}
+NO_SPEECH='No speech was found in that media. If it has music only, or the link is restricted, upload the video instead.'
+BROWSER_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'
 def b64e(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip('=')
 def b64d(text):
@@ -74,6 +77,114 @@ def download_audio(url,directory):
     with open(path,'wb') as f: stream_audio(url,f)
     if os.path.getsize(path)<1000: raise RuntimeError('No audio could be downloaded from that link. Upload the video instead.')
     return path,meta
+def http_open(url,headers=None,timeout=20):
+    req=urllib.request.Request(url,headers=headers or {'User-Agent':BROWSER_UA})
+    return urllib.request.urlopen(req,timeout=timeout)
+def instagram_code(url):
+    host=(urlparse(url).hostname or '').lower()
+    if not (host=='instagram.com' or host.endswith('.instagram.com')): return None
+    m=re.search(r'/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)',urlparse(url).path)
+    return m.group(1) if m else None
+def instagram_embed_download(url,directory):
+    code=instagram_code(url)
+    if not code: raise RuntimeError('That Instagram link could not be read. Upload the video instead.')
+    embed='https://www.instagram.com/reel/'+code+'/embed/captioned/'
+    with http_open(embed,{'User-Agent':BROWSER_UA},timeout=20) as resp:
+        page=resp.read(5000000).decode('utf-8','ignore')
+    m=re.search(r'video_url.{0,12}?(https:.*?)(?:\\"|")',page,re.S)
+    if not m: raise RuntimeError('This Instagram reel could not be read. Make sure it is public, or upload the video instead.')
+    video_url=m.group(1).replace('\\/','/').replace('&amp;','&')
+    video_url=re.sub(r'\\u([0-9a-fA-F]{4})',lambda x: chr(int(x.group(1),16)),video_url)
+    path=os.path.join(directory,'instagram.mp4'); total=0
+    with http_open(video_url,{'User-Agent':'Mozilla/5.0','Referer':'https://www.instagram.com/'},timeout=20) as resp, open(path,'wb') as f:
+        while True:
+            chunk=resp.read(262144)
+            if not chunk: break
+            total+=len(chunk)
+            if total>200*1024*1024: raise RuntimeError('That video is too large. Upload a shorter clip instead.')
+            f.write(chunk)
+    if total<1000: raise RuntimeError('No video could be downloaded from that Instagram link. Upload the video instead.')
+    return path
+def youtube_id(url):
+    parsed=urlparse(url); host=(parsed.hostname or '').lower()
+    if host=='youtu.be' or host.endswith('.youtu.be'):
+        parts=[p for p in parsed.path.split('/') if p]
+        return parts[0] if parts and re.fullmatch(r'[A-Za-z0-9_-]{6,}',parts[0]) else None
+    if not (host=='youtube.com' or host.endswith('.youtube.com')): return None
+    vid=parse_qs(parsed.query).get('v',[''])[0]
+    if re.fullmatch(r'[A-Za-z0-9_-]{6,}',vid or ''): return vid
+    m=re.search(r'/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,})',parsed.path)
+    return m.group(1) if m else None
+def vtt_time(parts):
+    h=int(parts[0] or 0); return round(h*3600+int(parts[1])*60+int(parts[2])+int((parts[3]+'000')[:3])/1000,2)
+def parse_vtt(text):
+    out=[]; lines=text.replace('\r','').split('\n'); i=0
+    stamp=r'(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})'
+    while i<len(lines):
+        m=re.match(stamp+r'\s*-->\s*'+stamp,lines[i].strip())
+        if not m: i+=1; continue
+        start=vtt_time(m.groups()[:4]); end=vtt_time(m.groups()[4:]); i+=1; parts=[]
+        while i<len(lines) and lines[i].strip():
+            parts.append(re.sub(r'<[^>]+>','',lines[i]).strip()); i+=1
+        caption=' '.join(' '.join(parts).split())
+        caption=caption.replace('&amp;','&').replace('&lt;','<').replace('&gt;','>').replace('&quot;','"').replace('&#39;',"'")
+        if caption and (not out or out[-1]['text']!=caption): out.append({'start':start,'end':end,'text':caption})
+    return out
+def invidious_instances():
+    instances=['https://yt.chocolatemoo53.com']
+    try:
+        with http_open('https://api.invidious.io/instances.json?sort_by=type,users',{'User-Agent':'Mozilla/5.0'},timeout=10) as resp:
+            data=json.loads(resp.read(2000000).decode('utf-8','ignore'))
+        for item in data:
+            info=item[1] if isinstance(item,list) and len(item)>1 and isinstance(item[1],dict) else {}
+            uri=str(info.get('uri') or '').rstrip('/')
+            if info.get('api') and uri.startswith('https://') and uri not in instances: instances.append(uri)
+            if len(instances)>=9: break
+    except Exception: pass
+    return instances
+def invidious_captions(video_id,language='en'):
+    wanted=LANG_NAMES.get(language,language)
+    for base in invidious_instances():
+        try:
+            with http_open(base+'/api/v1/captions/'+video_id,{'User-Agent':'Mozilla/5.0'},timeout=15) as resp:
+                data=json.loads(resp.read(2000000).decode('utf-8','ignore'))
+            tracks=data.get('captions') or []
+            if not tracks: continue
+            def matches(track,code,name):
+                label=str(track.get('label') or '').lower(); lang=str(track.get('language_code') or track.get('languageCode') or '').lower()
+                return lang==code or lang.startswith(code+'-') or label==name or label.startswith(name+' ')
+            track=next((t for t in tracks if matches(t,language,wanted)),None)
+            if track is None: track=next((t for t in tracks if matches(t,'en','english')),tracks[0])
+            label=track.get('label')
+            if not label: continue
+            with http_open(base+'/api/v1/captions/'+video_id+'?label='+quote(str(label)),{'User-Agent':'Mozilla/5.0'},timeout=15) as resp:
+                segs=parse_vtt(resp.read(5000000).decode('utf-8','ignore'))
+            if segs: return segs
+        except Exception: continue
+    return None
+def transcribe_url(url,language,translate,directory):
+    vid=youtube_id(url)
+    if vid:
+        segs=invidious_captions(vid,language)
+        if segs: return segs,{'title':None,'duration':None}
+        try:
+            apath,meta=download_audio(url,directory)
+        except RuntimeError as e:
+            if 'longer than 20 minutes' in str(e): raise
+            raise RuntimeError('That YouTube video could not be read. Make sure it is public and has captions, or upload the video instead.')
+        return transcribe_file(apath,language,translate),meta
+    if instagram_code(url):
+        try:
+            apath=instagram_embed_download(url,directory)
+            return transcribe_file(apath,language,translate),{'title':None,'duration':None}
+        except Exception:
+            try:
+                apath,meta=download_audio(url,directory)
+            except Exception:
+                raise RuntimeError('This Instagram reel could not be read. Make sure it is public, or upload the video instead.')
+            return transcribe_file(apath,language,translate),meta
+    apath,meta=download_audio(url,directory)
+    return transcribe_file(apath,language,translate),meta
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def cors(self):
@@ -130,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                     fpath=os.path.join(td,'upload.bin')
                     with open(fpath,'wb') as f: f.write(file_bytes)
                     segs=transcribe_file(fpath,language,translate)
+                if not segs: return self.json_reply(422,{'error':NO_SPEECH})
                 return self.json_reply(200,{'ok':True,'segments':segs,'text':' '.join(s['text'] for s in segs)})
             length=min(int(self.headers.get('Content-Length','0')),8192)
             data=json.loads(self.rfile.read(length) or b'{}')
@@ -137,8 +249,8 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/transcribe':
                 language=LANGS.get(str(data.get('language') or 'en').lower(),'en')
                 with tempfile.TemporaryDirectory() as td:
-                    apath,meta=download_audio(url,td)
-                    segs=transcribe_file(apath,language,bool(data.get('translate')))
+                    segs,meta=transcribe_url(url,language,bool(data.get('translate')),td)
+                if not segs: return self.json_reply(422,{'error':NO_SPEECH})
                 return self.json_reply(200,{'ok':True,'title':meta.get('title'),'duration':meta.get('duration'),'segments':segs,'text':' '.join(s['text'] for s in segs)})
             meta=probe(url); token=sign({'url':url,'exp':int(time.time())+TOKEN_TTL})
             return self.json_reply(200,{'ok':True,**meta,'audio_path':'/audio?token='+token})
