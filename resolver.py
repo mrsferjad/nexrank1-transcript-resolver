@@ -129,6 +129,21 @@ def parse_vtt(text):
         caption=' '.join(' '.join(parts).split())
         caption=caption.replace('&amp;','&').replace('&lt;','<').replace('&gt;','>').replace('&quot;','"').replace('&#39;',"'")
         if caption and (not out or out[-1]['text']!=caption): out.append({'start':start,'end':end,'text':caption})
+    # YouTube auto captions are rolling: a long cue repeats the previous
+    # line plus new words, then an ultra-short cue carries the clean new
+    # fragment. When those short cues dominate, keep only them so the
+    # transcript does not repeat every line three times.
+    short=[s for s in out if s['end']-s['start']<0.1]
+    if len(short)>=10 and len(short)>=len(out)*0.3:
+        merged=[]
+        for idx,s in enumerate(short):
+            end=short[idx+1]['start'] if idx+1<len(short) else s['start']+2
+            if merged and len(merged[-1]['text'].split())<18 and s['start']-merged[-1]['start']<15:
+                merged[-1]['text']=(merged[-1]['text']+' '+s['text']).strip()
+                merged[-1]['end']=round(end,2)
+            else:
+                merged.append({'start':s['start'],'end':round(end,2),'text':s['text']})
+        return merged
     return out
 def invidious_instances():
     instances=['https://yt.chocolatemoo53.com']
@@ -144,23 +159,30 @@ def invidious_instances():
     return instances
 def invidious_captions(video_id,language='en'):
     wanted=LANG_NAMES.get(language,language)
-    for base in invidious_instances():
-        try:
-            with http_open(base+'/api/v1/captions/'+video_id,{'User-Agent':'Mozilla/5.0'},timeout=15) as resp:
-                data=json.loads(resp.read(2000000).decode('utf-8','ignore'))
-            tracks=data.get('captions') or []
-            if not tracks: continue
-            def matches(track,code,name):
-                label=str(track.get('label') or '').lower(); lang=str(track.get('language_code') or track.get('languageCode') or '').lower()
-                return lang==code or lang.startswith(code+'-') or label==name or label.startswith(name+' ')
-            track=next((t for t in tracks if matches(t,language,wanted)),None)
-            if track is None: track=next((t for t in tracks if matches(t,'en','english')),tracks[0])
-            label=track.get('label')
-            if not label: continue
-            with http_open(base+'/api/v1/captions/'+video_id+'?label='+quote(str(label)),{'User-Agent':'Mozilla/5.0'},timeout=15) as resp:
-                segs=parse_vtt(resp.read(5000000).decode('utf-8','ignore'))
-            if segs: return segs
-        except Exception: continue
+    # The public Invidious instance is intermittent: the same video can
+    # fail once and succeed seconds later. Retry before falling back to
+    # yt-dlp, which YouTube usually bot-blocks from datacenter IPs.
+    for attempt in range(3):
+        if attempt: time.sleep(attempt*1.5)
+        for base in invidious_instances():
+            try:
+                with http_open(base+'/api/v1/captions/'+video_id,{'User-Agent':'Mozilla/5.0'},timeout=15) as resp:
+                    data=json.loads(resp.read(2000000).decode('utf-8','ignore'))
+                tracks=data.get('captions') or []
+                if not tracks: continue
+                def matches(track,code,name):
+                    label=str(track.get('label') or '').lower(); lang=str(track.get('language_code') or track.get('languageCode') or '').lower()
+                    return lang==code or lang.startswith(code+'-') or label==name or label.startswith(name+' ')
+                track=next((t for t in tracks if matches(t,language,wanted)),None)
+                if track is None: track=next((t for t in tracks if matches(t,'en','english')),tracks[0])
+                label=track.get('label')
+                if not label: continue
+                track_url=str(track.get('url') or '')
+                caption_url=base+track_url if track_url.startswith('/') else base+'/api/v1/captions/'+video_id+'?label='+quote(str(label))
+                with http_open(caption_url,{'User-Agent':'Mozilla/5.0'},timeout=15) as resp:
+                    segs=parse_vtt(resp.read(5000000).decode('utf-8','ignore'))
+                if segs: return segs
+            except Exception: continue
     return None
 def transcribe_url(url,language,translate,directory):
     vid=youtube_id(url)
